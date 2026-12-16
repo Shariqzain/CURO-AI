@@ -295,6 +295,25 @@ def build_local_graph_data(kg_data: dict) -> dict:
         if key not in seen_links:
             seen_links.add(key)
             unique_links.append(link)
+            
+    # Enforce global connectivity to the central topic (prevent floating clusters)
+    from collections import defaultdict
+    adj = defaultdict(list)
+    for link in unique_links:
+        adj[link["source"]].append(link["target"])
+        adj[link["target"]].append(link["source"])
+        
+    visited = set()
+    q = [topic]
+    while q:
+        curr = q.pop(0)
+        if curr not in visited:
+            visited.add(curr)
+            q.extend(adj[curr])
+            
+    for node in nodes:
+        if node not in visited:
+            unique_links.append({"source": topic, "target": node, "label": "ASSOCIATED_WITH"})
     
     nodes_list = [{"id": node, "label": node} for node in nodes]
     return {"nodes": nodes_list, "links": unique_links}
@@ -525,11 +544,21 @@ def process_curo_query(user_query: str, demography: dict = None, user_id: str = 
     # 5. Graph Architect - Revamped for Better Linkage and Lower Token Usage
     kg_prompt = PromptTemplate.from_template(
         "ROLE: You are an expert Clinical Ontologist.\n"
-        "TASK: Extract an interconnected clinical knowledge network regarding the diagnosis: {topic}.\n"
-        "TEXT:\n{text}\n\n"
-        "INSTRUCTION: Extract exact logical relationships (Triplets) linking {topic} to its Symptoms, Causes, Diagnostic Tests, and Treatments. "
-        "Also link specific symptoms to treatments if applicable. DO NOT create disconnected floating nodes.\n"
-        "CRITICAL: Output ONLY a JSON object populated with ACTUAL INSTANCES from the text. DO NOT output a JSON Schema.\n"
+        "TASK: Extract a rich, interconnected clinical knowledge network anchored on the primary diagnosis: {topic}.\n\n"
+        "PATIENT SYMPTOMS: {patient_symptoms}\n"
+        "CLINICAL PATHWAYS & TREATMENTS: {clinical_pathways}\n"
+        "ALTERNATIVE DIFFERENTIAL DIAGNOSES: {differentials}\n"
+        "ACADEMIC LITERATURE:\n{text}\n\n"
+        "INSTRUCTION: Extract exact logical relationships (Triplets). You MUST create a complex, interconnected web, NOT a simple star graph. "
+        "Rules for relationships:\n"
+        "1. Link {topic} to patient symptoms (PRESENTS_WITH), Risk Factors (INCREASES_RISK), Treatments (TREATED_WITH), and Differentials (DIFFERENTIAL_DIAGNOSIS).\n"
+        "2. CRITICAL - DIRECTIONALITY: Relationships MUST make logical sense when read as 'Subject -> Relation -> Object'. Always use ACTIVE VOICE.\n"
+        "   - Ensure the subject actively performs the relation on the object (e.g., [Entity A] -[TRIGGERS/CAUSES/DIAGNOSES]-> [Entity B], avoiding passive forms like TRIGGERED_BY).\n"
+        "3. CRITICAL - INTERLINKING: You MUST also interlink the peripheral nodes to each other! For example:\n"
+        "   - Link specific treatments directly to the exact symptoms they relieve.\n"
+        "   - Link differential diagnoses directly to the shared symptoms they present with.\n"
+        "DO NOT create a simple hub-and-spoke graph. Ensure there are many cross-connections between symptoms, treatments, and differentials.\n"
+        "CRITICAL: Output ONLY a JSON object populated with ACTUAL INSTANCES. DO NOT output a JSON Schema.\n"
         "FORMAT INSTRUCTIONS: {format_instructions}"
     )
     # Use StrOutputParser to intercept raw JSON for manual cleanup before strict Pydantic parsing
@@ -547,8 +576,14 @@ def process_curo_query(user_query: str, demography: dict = None, user_id: str = 
         if not combined_text.strip():
             combined_text = f"Standard medical facts and clinical pathways for {winning_topic}."
         
+        # Filter out the winning diagnosis from the extracted DDx for the differentials list
+        other_differentials = [d for d in clinical_terms if d != winning_topic]
+        
         raw_completion = kg_chain.invoke({
             "topic": winning_topic, 
+            "patient_symptoms": user_query,
+            "clinical_pathways": clinical_pathways,
+            "differentials": ", ".join(other_differentials) if other_differentials else "None",
             "text": combined_text,
             "format_instructions": kg_parser.get_format_instructions()
         })
@@ -557,8 +592,13 @@ def process_curo_query(user_query: str, demography: dict = None, user_id: str = 
         cleaned_json = clean_json_response(raw_completion)
         parsed_dict = json.loads(cleaned_json)
         
+        # Safely extract relationships regardless of casing
+        raw_rels = parsed_dict.get("relationships", parsed_dict.get("Relationships", []))
+        if not isinstance(raw_rels, list):
+            raw_rels = []
+            
         valid_rels = [
-            r for r in parsed_dict.get("relationships", [])
+            r for r in raw_rels
             if isinstance(r, dict) and r.get("subject") and r.get("relation") and r.get("object")
         ]
         parsed_dict["relationships"] = valid_rels
